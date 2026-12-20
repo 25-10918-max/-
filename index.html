@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>소나무 병해 분류 AI</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px 16px; font-family: Arial, "Noto Sans KR", sans-serif; background: #f3f7f1; color: #203126; }
+    main { max-width: 680px; margin: 0 auto; background: white; padding: 26px; border-radius: 20px; box-shadow: 0 8px 28px rgba(25,60,35,.10); }
+    h1 { margin: 0 0 8px; font-size: 27px; }
+    .sub { color: #647368; margin: 0 0 22px; line-height: 1.6; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .pick { display: block; text-align: center; padding: 15px 10px; border-radius: 12px; background: #23643d; color: white; font-weight: 700; cursor: pointer; }
+    .pick.secondary { background: #e6f0e8; color: #205a36; border: 1px solid #c8ddcd; }
+    input[type="file"] { display: none; }
+    .pick.disabled { opacity: .55; pointer-events: none; }
+    #preview { display: none; width: 100%; max-height: 390px; object-fit: contain; margin: 20px auto 12px; border-radius: 12px; background: #f4f6f4; }
+    #status { margin: 18px 0 8px; color: #526358; line-height: 1.5; }
+    #results { margin-top: 14px; }
+    .result { padding: 13px 14px; margin: 9px 0; background: #f2f7f2; border-radius: 10px; }
+    .result-top { display: flex; justify-content: space-between; gap: 12px; font-weight: 700; margin-bottom: 8px; }
+    .bar { height: 9px; background: #dce8de; border-radius: 99px; overflow: hidden; }
+    .fill { height: 100%; background: #398653; border-radius: 99px; }
+    .notice { padding: 15px; background: #fff5df; border-radius: 10px; line-height: 1.6; }
+    .note { font-size: 13px; color: #718075; line-height: 1.55; margin-top: 22px; }
+    @media (max-width: 460px) { body { padding: 16px 10px; } main { padding: 20px 16px; } h1 { font-size: 23px; } .actions { grid-template-columns: 1fr; } .pick { padding: 17px 10px; } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>🌲 소나무 병해 분류 AI</h1>
+  <p class="sub">소나무 잎 사진을 선택하거나 카메라로 촬영하면 AI가 학습한 유형을 예측합니다.</p>
+  <div class="actions">
+    <label class="pick disabled" id="uploadLabel" for="uploadInput">🖼️ 사진 파일 업로드</label>
+    <input id="uploadInput" type="file" accept="image/*" />
+    <label class="pick secondary disabled" id="cameraLabel" for="cameraInput">📷 사진 촬영하기</label>
+    <input id="cameraInput" type="file" accept="image/*" capture="environment" />
+  </div>
+  <img id="preview" alt="선택한 사진 미리보기" />
+  <div id="status" role="status">AI 모델을 불러오는 중입니다. 잠시 기다려 주세요.</div>
+  <div id="results" aria-live="polite"></div>
+  <p class="note">※ 이 결과는 학습된 이미지 모델의 예측이며 전문적인 병해 진단을 대신하지 않습니다. 소나무가 아닌 사진이나 학습 데이터와 다른 사진은 정확하게 구분하지 못할 수 있습니다.</p>
+</main>
+<script>
+  const MODEL_URL = "./model/";
+  const statusEl = document.getElementById("status");
+  const preview = document.getElementById("preview");
+  const resultsEl = document.getElementById("results");
+  const uploadInput = document.getElementById("uploadInput");
+  const cameraInput = document.getElementById("cameraInput");
+  const uploadLabel = document.getElementById("uploadLabel");
+  const cameraLabel = document.getElementById("cameraLabel");
+
+  let model = null;
+  let imageRequestId = 0;
+  let currentImageUrl = null;
+
+  function setReady(ready) {
+    uploadLabel.classList.toggle("disabled", !ready);
+    cameraLabel.classList.toggle("disabled", !ready);
+  }
+
+  async function loadModel() {
+    try {
+      if (!window.tmImage) throw new Error("Teachable Machine 라이브러리를 불러오지 못했습니다.");
+      model = await tmImage.load(MODEL_URL + "model.json", MODEL_URL + "metadata.json");
+      statusEl.textContent = "모델 준비 완료! 사진을 업로드하거나 촬영해 주세요.";
+      setReady(true);
+    } catch (error) {
+      console.error("모델 로딩 오류:", error);
+      statusEl.textContent = "AI 모델을 불러오지 못했습니다. model 폴더의 model.json, metadata.json, weights.bin 파일을 확인해 주세요. 자세한 오류는 브라우저 Console에서 확인할 수 있습니다.";
+      setReady(false);
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  async function handleImage(file) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      statusEl.textContent = "이미지 파일을 선택해 주세요.";
+      return;
+    }
+    const requestId = ++imageRequestId;
+    statusEl.textContent = "사진을 불러오는 중입니다...";
+    resultsEl.innerHTML = "";
+
+    const imageUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = async () => {
+      if (requestId !== imageRequestId) { URL.revokeObjectURL(imageUrl); return; }
+      if (currentImageUrl) URL.revokeObjectURL(currentImageUrl);
+      currentImageUrl = imageUrl;
+      preview.src = imageUrl;
+      preview.style.display = "block";
+
+      if (!model) {
+        statusEl.textContent = "AI 모델이 아직 준비되지 않았습니다. 페이지를 새로고침한 뒤 모델 로딩이 완료되면 다시 시도해 주세요.";
+        return;
+      }
+
+      try {
+        statusEl.textContent = "사진을 분석하고 있습니다...";
+        const predictions = await model.predict(image);
+        if (requestId !== imageRequestId) return;
+        predictions.sort((a, b) => b.probability - a.probability);
+        const highest = predictions[0];
+        if (!highest) throw new Error("모델에서 예측 결과를 받지 못했습니다.");
+
+        const isNotPine = highest.className.includes("아님") || highest.className.includes("아닌");
+        if (isNotPine) {
+          statusEl.textContent = "소나무가 아닌 사진으로 판단했습니다.";
+          resultsEl.innerHTML = `<div class="notice"><strong>🌿 소나무 사진이 아닙니다.</strong><br>소나무 병해 분석 대상이 아닙니다. 소나무 사진을 입력해 주세요.<br><small>AI 예측 확률: ${(highest.probability * 100).toFixed(1)}%</small></div>`;
+          return;
+        }
+
+        statusEl.textContent = "분석 완료! 아래는 AI의 예측 결과입니다.";
+        resultsEl.innerHTML = predictions.map((p, i) => {
+          const percent = (p.probability * 100).toFixed(1);
+          return `<div class="result"><div class="result-top"><span>${i + 1}. ${escapeHtml(p.className)}</span><span>${percent}%</span></div><div class="bar"><div class="fill" style="width:${percent}%"></div></div></div>`;
+        }).join("");
+      } catch (error) {
+        console.error("사진 분석 오류:", error);
+        if (requestId === imageRequestId) statusEl.textContent = "사진 분석 중 오류가 발생했습니다. 페이지를 새로고침하고 다시 시도해 주세요.";
+      }
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(imageUrl);
+      if (requestId === imageRequestId) statusEl.textContent = "사진을 열 수 없습니다. 다른 이미지 파일을 선택해 주세요.";
+    };
+    image.src = imageUrl;
+  }
+
+  uploadInput.addEventListener("change", event => {
+    handleImage(event.target.files[0]);
+    event.target.value = "";
+  });
+  cameraInput.addEventListener("change", event => {
+    handleImage(event.target.files[0]);
+    event.target.value = "";
+  });
+
+  setReady(false);
+  loadModel();
+</script>
+</body>
+</html>
